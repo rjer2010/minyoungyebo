@@ -155,14 +155,16 @@ FEATURE_COLS = [
     "TD_lag_1h", "TA_TD_diff",
 ]
 
+# 도시별: (격자 nx, 격자 ny, ASOS 관측소 번호)
+# 성남은 전용 ASOS 관측소가 없어 가장 가까운 수원(119) 사용
 CITIES = {
-    "서울": (60, 127),
-    "성남": (63, 124),
-    "부산": (98, 76),
-    "대구": (89, 90),
-    "인천": (55, 124),
-    "광주": (58, 74),
-    "대전": (67, 100),
+    "서울": (60, 127, "108"),
+    "성남": (63, 124, "119"),
+    "부산": (98, 76, "159"),
+    "대구": (89, 90, "143"),
+    "인천": (55, 124, "112"),
+    "광주": (58, 74, "156"),
+    "대전": (67, 100, "133"),
 }
 
 # ──────────────────────────────────────────
@@ -287,15 +289,14 @@ def build_features(df):
     df["TD_lag_1h"] = 0.0
     df["TA_TD_diff"] = 0.0
 
-    # 48h/168h lag: 수집 데이터(최근 4일)가 짧아 NaN 발생 가능
-    # → 가장 오래된 관측값으로 보완
+    # ASOS 8일치 수집으로 168h lag까지 실데이터 확보
+    # 그래도 맨 앞부분은 NaN이므로 보수적으로 보완 후 제거
     for col in ["TA_lag_48h", "TA_lag_168h"]:
         if len(df):
             df[col] = df[col].fillna(df["TA"].iloc[0])
 
-    # 48h/168h를 제외한 나머지 피처 기준으로 결측 제거
-    drop_check = [c for c in FEATURE_COLS if c not in ("TA_lag_48h", "TA_lag_168h")]
-    return df.dropna(subset=drop_check)
+    return df.dropna(subset=[c for c in FEATURE_COLS
+                             if c not in ("TA_lag_48h", "TA_lag_168h")])
 
 
 def patch_pa_td(scaled, feature_cols):
@@ -310,57 +311,60 @@ def patch_pa_td(scaled, feature_cols):
     return scaled
 
 # ──────────────────────────────────────────
-# 기상청 초단기실황 API (최근 48시간)
+# 데이터 수집: ASOS 시간별 실측 (1h 간격, 최근 8일)
+#   + 초단기실황으로 최근 6시간 보강
+# 학습 데이터(ASOS 1h)와 동일한 해상도 → 평탄화 문제 해결
 # ──────────────────────────────────────────
 @st.cache_data(ttl=1800)
-def fetch_recent_obs(nx, ny, api_key):
+def fetch_recent_obs(nx, ny, stn_id, kma_key, asos_key):
     """
-    초단기실황(최근 6시간) + 단기예보(최근 4일) 조합
-    - 직전 6시간: 실제 관측값 사용 (정확)
-    - 그 이전: 단기예보 예측값으로 보완 (차선)
+    1단계: ASOS(kma_sfctm3.php)로 최근 8일치 1시간 간격 실측 수집
+            → 168h(일주일) lag까지 실제 데이터 확보
+    2단계: 초단기실황으로 최근 6시간 덮어쓰기 (가장 신선한 관측)
     """
     from datetime import datetime, timedelta
-    rows_obs = {}   # datetime → row
     now = datetime.now()
 
-    # ── 1단계: 단기예보로 최근 4일치 베이스 수집 (3시간 간격) ──
-    for day_offset in range(4, 0, -1):
-        dt = now - timedelta(days=day_offset)
-        base_date = dt.strftime("%Y%m%d")
-        for base_time in ["0200","0500","0800","1100","1400","1700","2000","2300"]:
-            url = "http://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getVilageFcst"
-            params = {
-                "serviceKey": api_key,
-                "pageNo": 1, "numOfRows": 1000,
-                "dataType": "JSON",
-                "base_date": base_date,
-                "base_time": base_time,
-                "nx": nx, "ny": ny
-            }
-            try:
-                items = requests.get(url, params=params, timeout=10).json()
-                items = items["response"]["body"]["items"]["item"]
-                df_tmp = pd.DataFrame(items)
-                for category, col in [("TMP","TA"),("REH","HM"),("WSD","WS")]:
-                    subset = df_tmp[df_tmp["category"] == category]
-                    for _, row in subset.iterrows():
-                        fcst_dt = datetime.strptime(
-                            row["fcstDate"] + row["fcstTime"], "%Y%m%d%H%M"
-                        )
-                        # 현재 시각 이전 데이터만 사용 (미래 예측값 제외)
-                        if fcst_dt <= now and fcst_dt not in rows_obs:
-                            rows_obs[fcst_dt] = {"datetime": fcst_dt}
-                        if fcst_dt <= now:
-                            rows_obs[fcst_dt][col] = float(row["fcstValue"])
-            except Exception:
-                continue
+    # ── 1단계: ASOS 8일치 (1시간 간격) ──
+    tm1 = (now - timedelta(days=8)).strftime("%Y%m%d%H%M")
+    tm2 = now.strftime("%Y%m%d%H%M")
+    url = "https://apihub.kma.go.kr/api/typ01/url/kma_sfctm3.php"
+    params = {"tm1": tm1, "tm2": tm2, "stn": stn_id,
+              "help": 0, "authKey": asos_key}
 
-    # ── 2단계: 초단기실황으로 최근 6시간 덮어쓰기 (실제 관측값) ──
+    df = None
+    try:
+        res = requests.get(url, params=params, timeout=15)
+        lines = [l for l in res.text.split("\n")
+                 if not l.startswith("#") and l.strip()]
+        if lines:
+            cols = ["datetime","stn","WD","WS","GST_WD","GST_WS","GST_TM",
+                    "PA","PS","PT","PR","TA","TD","HM","PV","RN","RN_DAY",
+                    "RN_JUN","RN_INT","SD_HR3","SD_DAY","SD_TOT","WC","WP",
+                    "WW","CA_TOT","CA_MID","CH_MIN","CT","CT_TOP","CT_MID",
+                    "CT_LOW","VS","SS","SI","ST_GD","TS","TE_005","TE_010",
+                    "TE_020","TE_030","ST_SEA","WH","BF","IR","IX"]
+            rows = [l.split() for l in lines]
+            df = pd.DataFrame(rows, columns=cols[:len(rows[0])])
+            df["datetime"] = pd.to_datetime(df["datetime"], format="%Y%m%d%H%M")
+            for c in ["TA", "HM", "WS"]:
+                df[c] = pd.to_numeric(df[c], errors="coerce")
+            df = df[["datetime", "TA", "HM", "WS"]]
+            df = df.replace([-9.0, -99.0, -999.0], np.nan)
+            df = df.dropna(subset=["TA"])
+            df = df.sort_values("datetime").reset_index(drop=True)
+    except Exception:
+        df = None
+
+    if df is None or len(df) < SEQ_LEN:
+        return None
+
+    # ── 2단계: 초단기실황으로 최근 6시간 덮어쓰기 ──
     for h in range(6, 0, -1):
         dt = now - timedelta(hours=h)
-        url = "http://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst"
-        params = {
-            "serviceKey": api_key,
+        url2 = "http://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst"
+        params2 = {
+            "serviceKey": kma_key,
             "pageNo": 1, "numOfRows": 50,
             "dataType": "JSON",
             "base_date": dt.strftime("%Y%m%d"),
@@ -368,32 +372,28 @@ def fetch_recent_obs(nx, ny, api_key):
             "nx": nx, "ny": ny
         }
         try:
-            items = requests.get(url, params=params, timeout=6).json()
+            items = requests.get(url2, params=params2, timeout=6).json()
             items = items["response"]["body"]["items"]["item"]
-            row = {"datetime": dt}
+            obs = {}
             for it in items:
-                if it["category"] == "T1H": row["TA"] = float(it["obsrValue"])
-                if it["category"] == "REH": row["HM"] = float(it["obsrValue"])
-                if it["category"] == "WSD": row["WS"] = float(it["obsrValue"])
-            # 기존 단기예보 값을 실제 관측값으로 덮어쓰기
-            closest = min(rows_obs.keys(),
-                         key=lambda x: abs((x - dt).total_seconds()),
-                         default=None)
-            if closest and abs((closest - dt).total_seconds()) <= 1800:
-                rows_obs[closest].update(row)
+                if it["category"] == "T1H": obs["TA"] = float(it["obsrValue"])
+                if it["category"] == "REH": obs["HM"] = float(it["obsrValue"])
+                if it["category"] == "WSD": obs["WS"] = float(it["obsrValue"])
+            if "TA" not in obs:
+                continue
+            target = dt.replace(minute=0, second=0, microsecond=0)
+            mask = df["datetime"] == target
+            if mask.any():
+                for k, v in obs.items():
+                    df.loc[mask, k] = v
             else:
-                rows_obs[dt] = row
+                new_row = {"datetime": target, **obs}
+                df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
         except Exception:
             continue
 
-    if not rows_obs:
-        return None
-
-    df = pd.DataFrame(list(rows_obs.values()))
     df = df.sort_values("datetime").reset_index(drop=True)
-    df = df.dropna(subset=["TA"])
-    df[["HM","WS"]] = df[["HM","WS"]].ffill().bfill()
-
+    df[["HM", "WS"]] = df[["HM", "WS"]].ffill().bfill()
     return df
 
 # ──────────────────────────────────────────
@@ -529,11 +529,17 @@ st.markdown(f"""
 with st.sidebar:
     st.markdown("### ⚙️ 설정")
     city_name = st.selectbox("도시 선택", list(CITIES.keys()))
-    nx, ny = CITIES[city_name]
+    nx, ny, stn_id = CITIES[city_name]
     try:
-        api_key = st.secrets["KMA_API_KEY"]
+        kma_key = st.secrets["KMA_API_KEY"]
     except Exception:
         st.error("⚠️ Streamlit Secrets에 KMA_API_KEY가 설정되지 않았습니다.")
+        st.stop()
+    try:
+        asos_key = st.secrets["ASOS_API_KEY"]
+    except Exception:
+        st.error("⚠️ Streamlit Secrets에 ASOS_API_KEY가 설정되지 않았습니다. "
+                 "(apihub.kma.go.kr 인증키를 추가해 주세요)")
         st.stop()
     run_btn = st.button("🔄 예측 실행", type="primary")
     st.markdown("---")
@@ -548,7 +554,8 @@ with st.sidebar:
     <b>피처</b><br>
     26개 (시간·lag·변화량·계절 등)<br><br>
     <b>데이터</b><br>
-    기상청 초단기실황 (최근 48h)<br><br>
+    ASOS 시간별 실측 (최근 8일)<br>
+    + 초단기실황 (최근 6h)<br><br>
     <b>예측 방식</b><br>
     재귀적 24스텝 예측<br>
     (lag 버퍼 정확 참조)
@@ -579,7 +586,7 @@ else:
 
     # 데이터 수집
     with st.spinner(f"🌐 {city_name} 최근 기상 데이터 수집 중..."):
-        df_raw = fetch_recent_obs(nx, ny, api_key)
+        df_raw = fetch_recent_obs(nx, ny, stn_id, kma_key, asos_key)
 
     if df_raw is None or len(df_raw) < 6:
         st.markdown(f"""
