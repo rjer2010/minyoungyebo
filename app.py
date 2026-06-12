@@ -2,7 +2,7 @@ import streamlit as st
 import numpy as np
 import pandas as pd
 import requests
-import pickle
+import joblib
 from datetime import datetime, timedelta
 import plotly.graph_objects as go
 
@@ -139,20 +139,29 @@ html, body, [class*="css"] {
 """, unsafe_allow_html=True)
 
 # ──────────────────────────────────────────
-# 상수 정의
+# 상수 정의 (v3: Multi-output, 35개 피처)
+# 순서는 학습 시 scaler에 맞춰져 있으므로 절대 변경 금지
 # ──────────────────────────────────────────
 SEQ_LEN = 24
+H_OUT = 24
+
 FEATURE_COLS = [
+    # 시간 주기성
     "hour_sin", "hour_cos", "month_sin", "month_cos",
-    "TA_lag_1h", "TA_lag_2h", "TA_lag_3h", "TA_lag_6h",
-    "TA_lag_12h", "TA_lag_24h",
-    "TA_roll_mean_6h", "TA_roll_std_6h", "TA_roll_mean_24h",
-    "diurnal_range", "HM", "WS",
+    # 기온 lag
+    "TA_lag_1h", "TA_lag_2h", "TA_lag_3h", "TA_lag_6h", "TA_lag_12h", "TA_lag_24h",
     "TA_lag_48h", "TA_lag_168h",
+    # 롤링 / 변화량
+    "TA_roll_mean_6h", "TA_roll_std_6h", "TA_roll_mean_24h",
     "TA_diff_1h", "TA_diff_3h", "TA_diff_6h",
-    "season",
-    "PA_lag_1h", "PA_diff_3h",
-    "TD_lag_1h", "TA_TD_diff",
+    # 기타
+    "diurnal_range", "HM", "WS", "season",
+    # 기압 / 이슬점 (실측)
+    "PA_lag_1h", "PA_diff_3h", "TD_lag_1h", "TA_TD_diff",
+    # 강수 / 운량 / 일사 lag (실측)
+    "RN_lag_1h", "RN_lag_3h", "CA_lag_1h", "CA_lag_24h", "SI_lag_1h",
+    # 예측 대상 24h의 날씨 요약 (현재는 평균값 주입, 추후 단기예보 연동 지점)
+    "fc_RN_sum", "fc_CA_mean", "fc_TA_range", "fc_TA_anom",
 ]
 
 # 도시별: (격자 nx, 격자 ny, ASOS 관측소 번호)
@@ -168,7 +177,8 @@ CITIES = {
 }
 
 # ──────────────────────────────────────────
-# numpy LSTM 순전파 (TensorFlow 불필요)
+# numpy LSTM Seq2Seq 순전파 (TensorFlow 불필요)
+# 구조: LSTM(128) → LSTM(64) → Dense(64,relu) → Dense(24)
 # ──────────────────────────────────────────
 def sigmoid(x):
     return 1.0 / (1.0 + np.exp(-np.clip(x, -500, 500)))
@@ -184,11 +194,10 @@ def lstm_cell(x, h, c, W, U, b):
     h_new = o * np.tanh(c_new)
     return h_new, c_new
 
-def lstm_predict_numpy(x_seq, weights):
+def lstm_v3_predict_numpy(x_seq, weights):
     """
-    x_seq: (seq_len, features) numpy array
-    weights: Colab에서 저장한 layer별 가중치 딕셔너리
-    반환: 스칼라 예측값 (스케일된 상태)
+    x_seq: (SEQ_LEN, n_features) — 과거 24시간 시퀀스
+    반환: (24,) — 향후 24시간 예측 (스케일된 상태)
     """
     layer_names = list(weights.keys())
 
@@ -210,43 +219,34 @@ def lstm_predict_numpy(x_seq, weights):
     for t in range(len(seq_out)):
         h2, c2 = lstm_cell(seq_out[t], h2, c2, W2, U2, b2)
 
-    # Dense(32, relu)
+    # Dense(64, relu)
     W3, b3 = weights[layer_names[2]]
     out = np.maximum(0, h2 @ W3 + b3)
 
-    # Dense(1, linear)
+    # Dense(24, linear) — 24시간 동시 출력
     W4, b4 = weights[layer_names[3]]
-    out = out @ W4 + b4
-
-    return float(out.ravel()[0])
+    return (out @ W4 + b4).ravel()
 
 # ──────────────────────────────────────────
-# 모델 로딩 (캐시)
+# 모델 로딩 (v3, joblib — 압축 pkl 호환)
 # ──────────────────────────────────────────
 @st.cache_resource
 def load_models():
     try:
-        with open("models/lstm_weights.pkl", "rb") as f:
-            lstm_w = pickle.load(f)
-        from xgboost import XGBRegressor
-        xgb = XGBRegressor()
-        xgb.load_model("models/xgb_model.json")
-        with open("models/lgb_model.pkl", "rb") as f:
-            lgb = pickle.load(f)
-        with open("models/rf_model.pkl", "rb") as f:
-            rf = pickle.load(f)
-        with open("models/meta_model.pkl", "rb") as f:
-            meta = pickle.load(f)
-        with open("models/scaler_X.pkl", "rb") as f:
-            scX = pickle.load(f)
-        with open("models/scaler_y.pkl", "rb") as f:
-            scY = pickle.load(f)
-        return lstm_w, xgb, lgb, rf, meta, scX, scY
-    except FileNotFoundError as e:
-        return None, None, None, None, None, None, None
+        lstm_w = joblib.load("models_v3/lstm_v3_weights.pkl")
+        xgb_m = joblib.load("models_v3/xgb_v3.pkl")
+        lgb_m = joblib.load("models_v3/lgb_v3.pkl")
+        rf_m = joblib.load("models_v3/rf_v3.pkl")
+        meta_m = joblib.load("models_v3/meta_v3.pkl")   # Ridge 24개 리스트
+        scX = joblib.load("models_v3/scaler_X.pkl")
+        scY = joblib.load("models_v3/scaler_y.pkl")
+        return (lstm_w, xgb_m, lgb_m, rf_m, meta_m, scX, scY), None
+    except Exception as e:
+        return None, str(e)
 
 # ──────────────────────────────────────────
-# 피처 엔지니어링 (학습 시와 동일한 26개 피처)
+# 피처 엔지니어링 (학습 시와 동일한 35개)
+# PA/TD/RN/CA/SI는 ASOS 실측 사용 — 더미값 아님
 # ──────────────────────────────────────────
 def build_features(df):
     df = df.copy().sort_values("datetime").reset_index(drop=True)
@@ -258,7 +258,6 @@ def build_features(df):
     df["month_sin"] = np.sin(2 * np.pi * df["month"] / 12)
     df["month_cos"] = np.cos(2 * np.pi * df["month"] / 12)
 
-    # lag 피처 (48h, 168h 포함)
     for lag in [1, 2, 3, 6, 12, 24, 48, 168]:
         df[f"TA_lag_{lag}h"] = df["TA"].shift(lag)
 
@@ -266,7 +265,6 @@ def build_features(df):
     df["TA_roll_std_6h"] = df["TA"].shift(1).rolling(6).std()
     df["TA_roll_mean_24h"] = df["TA"].shift(1).rolling(24).mean()
 
-    # 변화량 피처
     df["TA_diff_1h"] = df["TA"] - df["TA"].shift(1)
     df["TA_diff_3h"] = df["TA"] - df["TA"].shift(3)
     df["TA_diff_6h"] = df["TA"] - df["TA"].shift(6)
@@ -276,57 +274,72 @@ def build_features(df):
     df["date"] = df["datetime"].dt.date
     df = df.merge(daily[["diurnal_range"]], left_on="date", right_index=True, how="left")
 
-    # 계절 (0=겨울, 1=봄, 2=여름, 3=가을)
     df["season"] = df["month"].map(
         {12: 0, 1: 0, 2: 0, 3: 1, 4: 1, 5: 1,
          6: 2, 7: 2, 8: 2, 9: 3, 10: 3, 11: 3}
     )
 
-    # PA(기압)/TD(이슬점)는 단기예보 API에서 수집 불가
-    # → raw 0.0으로 채우고, scaled 공간에서 평균(0.0)으로 교정 (patch_pa_td)
-    df["PA_lag_1h"] = 0.0
-    df["PA_diff_3h"] = 0.0
-    df["TD_lag_1h"] = 0.0
-    df["TA_TD_diff"] = 0.0
+    # 기압 / 이슬점 — ASOS 실측 lag
+    df["PA_lag_1h"] = df["PA"].shift(1)
+    df["PA_diff_3h"] = df["PA"] - df["PA"].shift(3)
+    df["TD_lag_1h"] = df["TD"].shift(1)
+    df["TA_TD_diff"] = df["TA"] - df["TD"]
 
-    # ASOS 8일치 수집으로 168h lag까지 실데이터 확보
-    # 그래도 맨 앞부분은 NaN이므로 보수적으로 보완 후 제거
-    for col in ["TA_lag_48h", "TA_lag_168h"]:
+    # 강수 / 운량 / 일사 — ASOS 실측 lag
+    df["RN_lag_1h"] = df["RN"].shift(1)
+    df["RN_lag_3h"] = df["RN"].shift(3)
+    df["CA_lag_1h"] = df["CA_TOT"].shift(1)
+    df["CA_lag_24h"] = df["CA_TOT"].shift(24)
+    df["SI_lag_1h"] = df["SI"].shift(1)
+
+    # 미래 날씨 요약 — placeholder (transform 후 scaled 0.0 = 평균으로 교정)
+    for c in ["fc_RN_sum", "fc_CA_mean", "fc_TA_range", "fc_TA_anom"]:
+        df[c] = 0.0
+
+    # ── 결측 보완 ──
+    for c in ["RN_lag_1h", "RN_lag_3h", "SI_lag_1h"]:
+        df[c] = df[c].fillna(0.0)
+    for c in ["PA_lag_1h", "PA_diff_3h", "TD_lag_1h", "TA_TD_diff",
+              "CA_lag_1h", "CA_lag_24h"]:
+        df[c] = df[c].fillna(df[c].median())
+    # 컬럼 전체가 결측인 극단 상황 대비 최종 기본값
+    fallback = {"PA_lag_1h": 1008.0, "PA_diff_3h": 0.0,
+                "TD_lag_1h": float(df["TA"].mean() - 5) if len(df) else 10.0,
+                "TA_TD_diff": 5.0, "CA_lag_1h": 5.0, "CA_lag_24h": 5.0}
+    for c, v in fallback.items():
+        df[c] = df[c].fillna(v)
+    # 장기 lag — 데이터 앞부분 NaN은 가장 오래된 값으로 (시퀀스 끝부분은 실데이터)
+    for c in ["TA_lag_48h", "TA_lag_168h"]:
         if len(df):
-            df[col] = df[col].fillna(df["TA"].iloc[0])
+            df[c] = df[c].fillna(df["TA"].iloc[0])
 
-    return df.dropna(subset=[c for c in FEATURE_COLS
-                             if c not in ("TA_lag_48h", "TA_lag_168h")])
+    drop_check = [c for c in FEATURE_COLS if c not in ("TA_lag_48h", "TA_lag_168h")]
+    return df.dropna(subset=drop_check)
 
 
-def patch_pa_td(scaled, feature_cols):
+def patch_forecast_features(scaled, feature_cols):
     """
-    PA/TD 피처를 scaled 공간에서 평균(0.0)으로 교정.
-    raw 0이 그대로 transform되면 -200σ 수준의 극단값이 되어
-    모델이 '초저기압 한파'로 오판함 → 반드시 transform 이후에 교정.
+    fc_* (예측 대상 24h의 날씨 요약)를 scaled 공간에서 평균(0.0)으로 주입.
+    raw 0이 그대로 transform되면 비정상 극단값이 되므로 반드시 교정.
+    ※ 추후 단기예보(getVilageFcst) POP/SKY 연동 시 이 함수에서
+       실제 예보 기반 값을 scaled로 변환해 넣으면 됨.
     """
     idx = {c: i for i, c in enumerate(feature_cols)}
-    for col in ["PA_lag_1h", "PA_diff_3h", "TD_lag_1h", "TA_TD_diff"]:
+    for col in ["fc_RN_sum", "fc_CA_mean", "fc_TA_range", "fc_TA_anom"]:
         scaled[:, idx[col]] = 0.0
     return scaled
 
 # ──────────────────────────────────────────
-# 데이터 수집: ASOS 시간별 실측 (1h 간격, 최근 8일)
+# 데이터 수집: ASOS 시간별 실측 (1h 간격, 최근 10일)
 #   + 초단기실황으로 최근 6시간 보강
-# 학습 데이터(ASOS 1h)와 동일한 해상도 → 평탄화 문제 해결
+# 10일치 수집 → 168h(일주일) lag까지 실데이터 확보
 # ──────────────────────────────────────────
 @st.cache_data(ttl=1800)
 def fetch_recent_obs(nx, ny, stn_id, kma_key, asos_key):
-    """
-    1단계: ASOS(kma_sfctm3.php)로 최근 8일치 1시간 간격 실측 수집
-            → 168h(일주일) lag까지 실제 데이터 확보
-    2단계: 초단기실황으로 최근 6시간 덮어쓰기 (가장 신선한 관측)
-    """
-    from datetime import datetime, timedelta
     now = datetime.now()
 
-    # ── 1단계: ASOS 8일치 (1시간 간격) ──
-    tm1 = (now - timedelta(days=8)).strftime("%Y%m%d%H%M")
+    # ── 1단계: ASOS 10일치 (1시간 간격) ──
+    tm1 = (now - timedelta(days=10)).strftime("%Y%m%d%H%M")
     tm2 = now.strftime("%Y%m%d%H%M")
     url = "https://apihub.kma.go.kr/api/typ01/url/kma_sfctm3.php"
     params = {"tm1": tm1, "tm2": tm2, "stn": stn_id,
@@ -334,7 +347,7 @@ def fetch_recent_obs(nx, ny, stn_id, kma_key, asos_key):
 
     df = None
     try:
-        res = requests.get(url, params=params, timeout=15)
+        res = requests.get(url, params=params, timeout=20)
         lines = [l for l in res.text.split("\n")
                  if not l.startswith("#") and l.strip()]
         if lines:
@@ -347,11 +360,12 @@ def fetch_recent_obs(nx, ny, stn_id, kma_key, asos_key):
             rows = [l.split() for l in lines]
             df = pd.DataFrame(rows, columns=cols[:len(rows[0])])
             df["datetime"] = pd.to_datetime(df["datetime"], format="%Y%m%d%H%M")
-            for c in ["TA", "HM", "WS"]:
+            for c in ["TA", "TD", "HM", "WS", "PA", "RN", "CA_TOT", "SI"]:
                 df[c] = pd.to_numeric(df[c], errors="coerce")
-            df = df[["datetime", "TA", "HM", "WS"]]
+            df = df[["datetime", "TA", "TD", "HM", "WS", "PA", "RN", "CA_TOT", "SI"]]
             df = df.replace([-9.0, -99.0, -999.0], np.nan)
             df = df.dropna(subset=["TA"])
+            df = df.drop_duplicates("datetime")
             df = df.sort_values("datetime").reset_index(drop=True)
     except Exception:
         df = None
@@ -359,7 +373,7 @@ def fetch_recent_obs(nx, ny, stn_id, kma_key, asos_key):
     if df is None or len(df) < SEQ_LEN:
         return None
 
-    # ── 2단계: 초단기실황으로 최근 6시간 덮어쓰기 ──
+    # ── 2단계: 초단기실황으로 최근 6시간 TA/HM/WS 덮어쓰기 ──
     for h in range(6, 0, -1):
         dt = now - timedelta(hours=h)
         url2 = "http://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst"
@@ -393,134 +407,63 @@ def fetch_recent_obs(nx, ny, stn_id, kma_key, asos_key):
             continue
 
     df = df.sort_values("datetime").reset_index(drop=True)
-    df[["HM", "WS"]] = df[["HM", "WS"]].ffill().bfill()
+    # 보조 변수 결측 보완 (강수/일사는 0, 나머지는 전후값)
+    for c in ["RN", "SI"]:
+        df[c] = df[c].fillna(0.0)
+    for c in ["HM", "WS", "PA", "TD", "CA_TOT"]:
+        df[c] = df[c].ffill().bfill()
     return df
 
 # ──────────────────────────────────────────
-# 예측 함수 (재귀적 24스텝 — lag 버퍼 정확 참조)
+# 예측 함수 (Multi-output — 한 번 호출로 24시간)
+# 재귀 루프 없음 → 오차 누적 원천 제거
 # ──────────────────────────────────────────
-def predict_tomorrow(df_raw, models):
+def predict_next_24h(df_raw, models):
     lstm_w, xgb_m, lgb_m, rf_m, meta_m, scX, scY = models
 
     df_feat = build_features(df_raw)
-    if df_feat.empty or len(df_feat) < 6:
-        return None, f"피처 생성 후 데이터가 부족합니다 (수집: {len(df_feat)}행 / 최소 6행 필요)"
+    if df_feat.empty or len(df_feat) < SEQ_LEN:
+        return None, None, (f"피처 생성 후 데이터가 부족합니다 "
+                            f"({len(df_feat)}행 / 최소 {SEQ_LEN}행). "
+                            f"잠시 후 다시 시도해 주세요.")
 
-    # 수집량이 SEQ_LEN 미만이면 반복 패딩으로 보완
-    if len(df_feat) < SEQ_LEN:
-        repeat_times = (SEQ_LEN // len(df_feat)) + 1
-        df_feat = pd.concat([df_feat] * repeat_times, ignore_index=True).iloc[-SEQ_LEN:]
+    history_sc = scX.transform(df_feat[FEATURE_COLS].values)
+    history_sc = patch_forecast_features(history_sc, FEATURE_COLS)
 
-    # 사용 가능한 피처 컬럼만 선택
-    available = [c for c in FEATURE_COLS if c in df_feat.columns]
-    if len(available) < len(FEATURE_COLS):
-        missing = set(FEATURE_COLS) - set(available)
-        return None, f"피처 누락: {missing}"
+    seq = history_sc[-SEQ_LEN:]              # (24, 35) — 과거 24시간
+    tree_row = seq[-1].reshape(1, -1)        # (1, 35) — 마지막 시점
 
-    idx = {c: i for i, c in enumerate(FEATURE_COLS)}
+    # 베이스 모델 — 각각 (24,) 출력
+    p_lstm = lstm_v3_predict_numpy(seq, lstm_w)
+    p_xgb = np.asarray(xgb_m.predict(tree_row))[0]
+    p_lgb = np.asarray(lgb_m.predict(tree_row))[0]
+    p_rf = np.asarray(rf_m.predict(tree_row))[0]
 
-    # transform 후 PA/TD를 평균(0.0)으로 교정 (-200σ 한파 버그 방지)
-    history_sc = patch_pa_td(
-        scX.transform(df_feat[FEATURE_COLS].values), FEATURE_COLS
-    )
+    # 시간대별 Ridge 메타 결합
+    final_sc = np.array([
+        meta_m[h].predict(
+            np.array([[p_lstm[h], p_xgb[h], p_lgb[h], p_rf[h]]])
+        )[0]
+        for h in range(H_OUT)
+    ])
 
-    # 실측 기반 scaled TA 버퍼
-    # history_sc의 TA_lag_1h 컬럼 = 각 시각의 1시간 전 TA(scaled)
-    # → 한 칸 당겨서 "각 시각의 TA" 시계열 버퍼로 구성
-    sc_buf = list(history_sc[1:, idx["TA_lag_1h"]])
-    sc_buf.append(history_sc[-1, idx["TA_lag_1h"]])
+    temps = scY.inverse_transform(final_sc.reshape(-1, 1)).ravel()
 
-    predictions_sc = []
+    # 예측 시각: 마지막 관측의 다음 시간부터 24시간
+    last_dt = pd.to_datetime(df_feat["datetime"].iloc[-1])
+    times = [last_dt + timedelta(hours=h + 1) for h in range(H_OUT)]
 
-    # 내일 00시부터 시작하는 실제 시각 계산
-    from datetime import datetime, timedelta
-    tomorrow_start = (datetime.now() + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-
-    # vstack 반복 대신 list 누적 (속도 개선)
-    history_list = list(history_sc)
-
-    for step in range(24):
-        hist_arr = np.array(history_list)
-        seq = hist_arr[-SEQ_LEN:]
-        tree_row = hist_arr[-1].reshape(1, -1)
-        tree_df = pd.DataFrame(tree_row, columns=FEATURE_COLS)
-
-        # 베이스 모델 예측
-        p_lstm = lstm_predict_numpy(seq, lstm_w)
-        p_xgb = xgb_m.predict(tree_row)[0]
-        p_lgb = lgb_m.predict(tree_df)[0]   # DataFrame 입력 → 경고 제거
-        p_rf = rf_m.predict(tree_row)[0]
-
-        # 메타 모델 스태킹
-        stack = np.array([[p_lstm, p_xgb, p_lgb, p_rf]])
-        final_sc = meta_m.predict(stack)[0]
-        predictions_sc.append(final_sc)
-
-        # 예측값을 버퍼에 추가
-        sc_buf.append(final_sc)
-        N = len(sc_buf)
-
-        def get(h):
-            """h시간 전 scaled TA (버퍼 범위 초과 시 가장 오래된 값)"""
-            i = N - h
-            return sc_buf[i] if i >= 0 else sc_buf[0]
-
-        # 다음 스텝 피처 구성
-        next_row = hist_arr[-1].copy()
-        next_dt = tomorrow_start + timedelta(hours=step + 1)
-
-        # 시간/월 피처 (실제 예측 시각 기준)
-        next_row[idx["hour_sin"]] = np.sin(2 * np.pi * next_dt.hour / 24)
-        next_row[idx["hour_cos"]] = np.cos(2 * np.pi * next_dt.hour / 24)
-        next_row[idx["month_sin"]] = np.sin(2 * np.pi * next_dt.month / 12)
-        next_row[idx["month_cos"]] = np.cos(2 * np.pi * next_dt.month / 12)
-
-        # lag 피처 — 버퍼에서 정확한 시간으로 참조 (cascade 버그 수정)
-        for h, col in [(1, "TA_lag_1h"), (2, "TA_lag_2h"), (3, "TA_lag_3h"),
-                       (6, "TA_lag_6h"), (12, "TA_lag_12h"), (24, "TA_lag_24h"),
-                       (48, "TA_lag_48h"), (168, "TA_lag_168h")]:
-            next_row[idx[col]] = get(h)
-
-        # 변화량 피처
-        next_row[idx["TA_diff_1h"]] = get(1) - get(2)
-        next_row[idx["TA_diff_3h"]] = get(1) - get(4)
-        next_row[idx["TA_diff_6h"]] = get(1) - get(7)
-
-        # 롤링 피처
-        buf_6h = [get(h) for h in range(1, 7)]
-        buf_24h = [get(h) for h in range(1, 25)]
-        next_row[idx["TA_roll_mean_6h"]] = np.mean(buf_6h)
-        next_row[idx["TA_roll_std_6h"]] = np.std(buf_6h)
-        next_row[idx["TA_roll_mean_24h"]] = np.mean(buf_24h)
-        next_row[idx["diurnal_range"]] = max(buf_24h) - min(buf_24h)
-
-        # PA/TD는 항상 평균(0.0) 유지
-        next_row[idx["PA_lag_1h"]] = 0.0
-        next_row[idx["PA_diff_3h"]] = 0.0
-        next_row[idx["TD_lag_1h"]] = 0.0
-        next_row[idx["TA_TD_diff"]] = 0.0
-
-        history_list.append(next_row)
-
-    temps = scY.inverse_transform(
-        np.array(predictions_sc).reshape(-1, 1)
-    ).ravel()
-
-    return temps, None
+    return temps, times, None
 
 # ──────────────────────────────────────────
 # UI 렌더링
 # ──────────────────────────────────────────
 
-# 헤더
-tomorrow_str = (datetime.now() + timedelta(days=1)).strftime("%Y년 %m월 %d일")
 st.markdown(f"""
 <div class="weather-header">
     <div class="header-title">🌡️ AI 기온 예보</div>
     <div class="header-sub">
-        LSTM · XGBoost · LightGBM · RandomForest → 스태킹 앙상블 &nbsp;|&nbsp; {datetime.now().strftime('%Y-%m-%d %H:%M')} 기준
+        LSTM · XGBoost · LightGBM · RandomForest → 스태킹 앙상블 (v3 Multi-output) &nbsp;|&nbsp; {datetime.now().strftime('%Y-%m-%d %H:%M')} 기준
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -545,20 +488,21 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("""
     <div style="font-size:0.78rem; color:#888; line-height:1.7">
-    <b>모델 구성</b><br>
-    · LSTM (numpy 순전파)<br>
-    · XGBoost<br>
-    · LightGBM<br>
-    · RandomForest<br>
-    · Ridge 메타 모델<br><br>
+    <b>모델 구성 (v3)</b><br>
+    · LSTM Seq2Seq (numpy 순전파)<br>
+    · XGBoost ×24 (Multi-output)<br>
+    · LightGBM ×24 (Multi-output)<br>
+    · RandomForest (Multi-output)<br>
+    · Ridge 메타 모델 ×24<br><br>
     <b>피처</b><br>
-    26개 (시간·lag·변화량·계절 등)<br><br>
+    35개 (기온·기압·이슬점·<br>
+    강수·운량·일사 실측 포함)<br><br>
     <b>데이터</b><br>
-    ASOS 시간별 실측 (최근 8일)<br>
+    ASOS 시간별 실측 (최근 10일)<br>
     + 초단기실황 (최근 6h)<br><br>
     <b>예측 방식</b><br>
-    재귀적 24스텝 예측<br>
-    (lag 버퍼 정확 참조)
+    Multi-output 24시간 동시 예측<br>
+    (재귀 오차 누적 없음)
     </div>
     """, unsafe_allow_html=True)
 
@@ -566,54 +510,63 @@ with st.sidebar:
 if not run_btn:
     st.markdown(f"""
     <div class="status-box">
-        📍 <b>{city_name}</b> — 내일 ({tomorrow_str}) 시간대별 기온 예측을 시작하려면
+        📍 <b>{city_name}</b> — 지금 시점 기준 <b>향후 24시간</b> 기온 예측을 시작하려면
         사이드바에서 도시를 선택하고 <b>예측 실행</b>을 클릭하세요.
     </div>
     """, unsafe_allow_html=True)
 
 else:
     # 모델 로딩
-    models = load_models()
-    if models[0] is None:
-        st.markdown("""
+    models, load_err = load_models()
+    if models is None:
+        st.markdown(f"""
         <div class="error-box">
-        ❗ <b>모델 파일을 찾을 수 없습니다.</b><br>
-        <code>models/</code> 폴더에 다음 파일이 있는지 확인하세요:<br>
-        lstm_weights.pkl · xgb_model.json · lgb_model.pkl · rf_model.pkl · meta_model.pkl · scaler_X.pkl · scaler_y.pkl
+        ❗ <b>모델 로딩 실패.</b><br>
+        <code>models_v3/</code> 폴더에 다음 파일이 있는지 확인하세요:<br>
+        lstm_v3_weights.pkl · xgb_v3.pkl · lgb_v3.pkl · rf_v3.pkl · meta_v3.pkl · scaler_X.pkl · scaler_y.pkl<br><br>
+        <span style="font-size:0.78rem; opacity:0.8">상세: {load_err}</span>
         </div>
         """, unsafe_allow_html=True)
         st.stop()
 
     # 데이터 수집
-    with st.spinner(f"🌐 {city_name} 최근 기상 데이터 수집 중..."):
+    with st.spinner(f"🌐 {city_name} 최근 10일 관측 데이터 수집 중..."):
         df_raw = fetch_recent_obs(nx, ny, stn_id, kma_key, asos_key)
 
-    if df_raw is None or len(df_raw) < 6:
+    if df_raw is None or len(df_raw) < SEQ_LEN:
         st.markdown(f"""
         <div class="error-box">
-        ❗ 관측 데이터가 부족합니다 (수집: {len(df_raw) if df_raw is not None else 0}행 / 필요: 6행 이상).<br>
-        API 키와 격자 좌표를 확인하거나 잠시 후 다시 시도해 주세요.
+        ❗ 관측 데이터가 부족합니다 (수집: {len(df_raw) if df_raw is not None else 0}행 / 필요: {SEQ_LEN}행 이상).<br>
+        ASOS API 키를 확인하거나 잠시 후 다시 시도해 주세요.
         </div>
         """, unsafe_allow_html=True)
         st.stop()
 
     # 예측 실행
-    with st.spinner("🤖 AI 예측 중..."):
-        temps, err = predict_tomorrow(df_raw, models)
+    with st.spinner("🤖 AI 예측 중 (24시간 동시 출력)..."):
+        temps, times, err = predict_next_24h(df_raw, models)
 
     if err:
         st.markdown(f'<div class="error-box">❗ {err}</div>', unsafe_allow_html=True)
         st.stop()
 
     # ── 결과 표시 ──
-    hours = [f"{h:02d}:00" for h in range(24)]
+    today = datetime.now().date()
+
+    def fmt_time(t):
+        prefix = "내일 " if t.date() > today else ""
+        return f"{prefix}{t.hour:02d}시"
+
+    labels = [f"{t.hour:02d}시" for t in times]
     min_temp = float(temps.min())
     max_temp = float(temps.max())
-    min_hour = int(temps.argmin())
-    max_hour = int(temps.argmax())
+    min_idx = int(temps.argmin())
+    max_idx = int(temps.argmax())
     diurnal = max_temp - min_temp
+    avg_temp = float(temps.mean())
 
-    st.markdown(f"#### 📅 {city_name} · {tomorrow_str} 예측 결과")
+    range_str = f"{times[0].strftime('%m/%d %H시')} → {times[-1].strftime('%m/%d %H시')}"
+    st.markdown(f"#### 📅 {city_name} · 향후 24시간 예측 ({range_str})")
 
     # 지표 카드
     c1, c2, c3, c4 = st.columns(4)
@@ -622,14 +575,14 @@ else:
         <div class="metric-card">
             <div class="metric-label">🌅 예상 최저기온</div>
             <div class="metric-value">{min_temp:.1f}°</div>
-            <div class="metric-sub">{min_hour:02d}:00 최저</div>
+            <div class="metric-sub">{fmt_time(times[min_idx])} 최저</div>
         </div>""", unsafe_allow_html=True)
     with c2:
         st.markdown(f"""
         <div class="metric-card">
             <div class="metric-label">☀️ 예상 최고기온</div>
             <div class="metric-value">{max_temp:.1f}°</div>
-            <div class="metric-sub">{max_hour:02d}:00 최고</div>
+            <div class="metric-sub">{fmt_time(times[max_idx])} 최고</div>
         </div>""", unsafe_allow_html=True)
     with c3:
         st.markdown(f"""
@@ -639,10 +592,9 @@ else:
             <div class="metric-sub">최고 - 최저</div>
         </div>""", unsafe_allow_html=True)
     with c4:
-        avg_temp = float(temps.mean())
         st.markdown(f"""
         <div class="metric-card">
-            <div class="metric-label">🌡️ 일 평균기온</div>
+            <div class="metric-label">🌡️ 평균기온</div>
             <div class="metric-value">{avg_temp:.1f}°</div>
             <div class="metric-sub">24시간 평균</div>
         </div>""", unsafe_allow_html=True)
@@ -652,9 +604,8 @@ else:
     # Plotly 차트
     fig = go.Figure()
 
-    # 배경 영역
     fig.add_trace(go.Scatter(
-        x=hours, y=temps,
+        x=labels, y=temps,
         fill="tozeroy",
         fillcolor="rgba(59, 111, 212, 0.08)",
         line=dict(color="rgba(0,0,0,0)"),
@@ -662,24 +613,36 @@ else:
         hoverinfo="skip"
     ))
 
-    # 메인 라인
     fig.add_trace(go.Scatter(
-        x=hours,
+        x=labels,
         y=temps,
         mode="lines+markers",
         name="예측 기온",
         line=dict(color="#3b6fd4", width=2.5, shape="spline"),
         marker=dict(
-            size=[10 if i in (min_hour, max_hour) else 6 for i in range(24)],
-            color=["#e05a5a" if i == max_hour else "#3b6fd4" if i == min_hour else "#3b6fd4" for i in range(24)],
+            size=[10 if i in (min_idx, max_idx) else 6 for i in range(24)],
+            color=["#e05a5a" if i == max_idx else "#3b6fd4" for i in range(24)],
             line=dict(color="white", width=2)
         ),
         hovertemplate="<b>%{x}</b><br>기온: %{y:.1f}°C<extra></extra>"
     ))
 
-    # 최고/최저 주석
+    # 자정(내일 시작) 구분선
+    midnight_idx = next((i for i, t in enumerate(times) if t.hour == 0), None)
+    if midnight_idx is not None:
+        fig.add_vline(
+            x=labels[midnight_idx],
+            line_width=1, line_dash="dot", line_color="#b8c2d8"
+        )
+        fig.add_annotation(
+            x=labels[midnight_idx], y=1, yref="paper",
+            text="내일", showarrow=False,
+            font=dict(size=11, color="#8a92a0", family="DM Mono"),
+            yshift=8
+        )
+
     fig.add_annotation(
-        x=hours[max_hour], y=max_temp,
+        x=labels[max_idx], y=max_temp,
         text=f"최고 {max_temp:.1f}°C",
         showarrow=True, arrowhead=2, arrowcolor="#e05a5a",
         font=dict(size=12, color="#e05a5a", family="DM Mono"),
@@ -687,7 +650,7 @@ else:
         borderpad=4, ay=-36
     )
     fig.add_annotation(
-        x=hours[min_hour], y=min_temp,
+        x=labels[min_idx], y=min_temp,
         text=f"최저 {min_temp:.1f}°C",
         showarrow=True, arrowhead=2, arrowcolor="#3b6fd4",
         font=dict(size=12, color="#3b6fd4", family="DM Mono"),
@@ -696,7 +659,7 @@ else:
     )
 
     fig.update_layout(
-        title="",  # undefined 방지
+        title="",
         xaxis=dict(
             title="시각",
             showgrid=False,
@@ -723,11 +686,11 @@ else:
     # 시간대별 상세 테이블
     with st.expander("📋 시간대별 상세 기온 보기"):
         df_result = pd.DataFrame({
-            "시각": hours,
+            "시각": [fmt_time(t) for t in times],
             "예측 기온 (°C)": [f"{t:.1f}" for t in temps],
             "비고": [
-                "🔴 최고" if i == max_hour else
-                "🔵 최저" if i == min_hour else ""
+                "🔴 최고" if i == max_idx else
+                "🔵 최저" if i == min_idx else ""
                 for i in range(24)
             ]
         })
@@ -735,7 +698,8 @@ else:
 
     # 최근 수집 데이터 확인
     with st.expander("📡 수집된 최근 관측 데이터 확인"):
-        show_cols = [c for c in ["datetime", "TA", "HM", "WS"] if c in df_raw.columns]
+        show_cols = [c for c in ["datetime", "TA", "TD", "HM", "WS", "PA", "RN", "CA_TOT", "SI"]
+                     if c in df_raw.columns]
         st.dataframe(
             df_raw[show_cols].tail(12).reset_index(drop=True),
             use_container_width=True
