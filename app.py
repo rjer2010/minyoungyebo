@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import requests
 import joblib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import plotly.graph_objects as go
 
 # ──────────────────────────────────────────
@@ -142,6 +142,12 @@ html, body, [class*="css"] {
 # 상수 정의 (v3: Multi-output, 35개 피처)
 # 순서는 학습 시 scaler에 맞춰져 있으므로 절대 변경 금지
 # ──────────────────────────────────────────
+# Streamlit Cloud 서버는 UTC로 동작하므로, 현재 시각은 항상 한국 시간(KST)으로 계산
+KST = timezone(timedelta(hours=9))
+
+def now_kst():
+    return datetime.now(KST).replace(tzinfo=None)
+
 SEQ_LEN = 24
 H_OUT = 24
 
@@ -336,7 +342,7 @@ def patch_forecast_features(scaled, feature_cols):
 # ──────────────────────────────────────────
 @st.cache_data(ttl=1800)
 def fetch_recent_obs(nx, ny, stn_id, kma_key, asos_key):
-    now = datetime.now()
+    now = now_kst()
 
     # ── 1단계: ASOS 10일치 (1시간 간격) ──
     tm1 = (now - timedelta(days=10)).strftime("%Y%m%d%H%M")
@@ -463,7 +469,7 @@ st.markdown(f"""
 <div class="weather-header">
     <div class="header-title">🌡️ AI 기온 예보</div>
     <div class="header-sub">
-        LSTM · XGBoost · LightGBM · RandomForest → 스태킹 앙상블 (v3 Multi-output) &nbsp;|&nbsp; {datetime.now().strftime('%Y-%m-%d %H:%M')} 기준
+        LSTM · XGBoost · LightGBM · RandomForest → 스태킹 앙상블 (v3 Multi-output) &nbsp;|&nbsp; {now_kst().strftime('%Y-%m-%d %H:%M')} KST 기준
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -551,7 +557,7 @@ else:
         st.stop()
 
     # ── 결과 표시 ──
-    today = datetime.now().date()
+    today = now_kst().date()
 
     def fmt_time(t):
         prefix = "내일 " if t.date() > today else ""
